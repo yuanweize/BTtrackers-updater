@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" role="img" aria-labelledby="title desc">
+<title id="title">Tracker update data flow</title>
+<desc id="desc">Fetch public lists, validate and deduplicate, then merge current entries. Config mode backs up and atomically replaces a local file; RPC mode reads and updates the global option. Hybrid performs both.</desc>
+<rect width="960" height="320" rx="18" fill="#121a28"/>
+<g fill="#e2e8f0" font-family="system-ui, sans-serif"><text x="35" y="40" font-weight="700" font-size="21">Tracker update flow</text><text x="35" y="63" font-size="12" fill="#94a3b8">Source-derived architecture · not a live dashboard</text></g>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#7dd3fc"/></marker></defs>
+<g fill="#243248" stroke="#41607b"><rect x="35" y="130" width="170" height="70" rx="9"/><rect x="240" y="130" width="185" height="70" rx="9"/><rect x="460" y="130" width="170" height="70" rx="9"/><rect x="680" y="91" width="245" height="72" rx="9"/><rect x="680" y="204" width="245" height="72" rx="9"/></g>
+<g stroke="#7dd3fc" fill="none" stroke-width="2" marker-end="url(#arrow)"><path d="M205 165H237"/><path d="M425 165H457"/><path d="M630 165H651V127H676"/><path d="M630 165H651V240H676"/></g>
+<g font-family="system-ui, sans-serif" fill="#f3f6fa" font-size="14" font-weight="650"><text x="53" y="155">Public tracker lists</text><text x="258" y="155">URL validation</text><text x="478" y="155">Merge &amp; sort</text><text x="698" y="117">Local config</text><text x="698" y="230">aria2 JSON-RPC</text></g>
+<g font-family="system-ui, sans-serif" fill="#afbecf" font-size="12"><text x="53" y="178">Fetch / retry</text><text x="258" y="178">Filter and deduplicate</text><text x="478" y="178">Preserve existing entries</text><text x="698" y="141">Backup → atomic replace</text><text x="698" y="254">Read options → update</text><text x="35" y="290">Hybrid: local configuration and RPC paths</text></g>
+</svg>

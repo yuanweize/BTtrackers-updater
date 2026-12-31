@@ -9,6 +9,9 @@ import time
 import argparse
 import sys
 import uuid
+import shutil
+import tempfile
+from urllib.parse import urlsplit
 from datetime import datetime
 from pathlib import Path
 
@@ -47,10 +50,16 @@ class Config:
             try:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     user_config = json.load(f)
+                    if not isinstance(user_config, dict):
+                        raise ValueError("config must be a JSON object")
+                    rpc = user_config.pop("rpc", {})
+                    if not isinstance(rpc, dict):
+                        raise ValueError("rpc config must be a JSON object")
                     default_config.update(user_config)
+                    default_config["rpc"].update(rpc)
                     logging.info(f"已加载配置文件: {self.config_file}")
             except Exception as e:
-                logging.error(f"配置文件加载失败，使用默认配置: {e}")
+                raise ValueError(f"配置文件加载失败: {self.config_file}") from e
         else:
             logging.info("未找到配置文件，使用默认配置")
             # 创建默认配置文件
@@ -89,11 +98,9 @@ class Aria2RPC:
         request_id = str(uuid.uuid4())
         
         # 如果有secret，添加到参数开头
+        params = list(params or [])
         if self.secret:
-            if params is None:
-                params = [f"token:{self.secret}"]
-            else:
-                params.insert(0, f"token:{self.secret}")
+            params.insert(0, f"token:{self.secret}")
         
         return {
             "jsonrpc": "2.0",
@@ -116,15 +123,22 @@ class Aria2RPC:
             )
             
             if response.status_code != 200:
-                raise Exception(f"HTTP {response.status_code}: {response.text}")
+                raise Exception(f"HTTP {response.status_code}")
             
             result = response.json()
             
+            if not isinstance(result, dict):
+                raise ValueError("Invalid RPC response")
             if 'error' in result:
                 error = result['error']
-                raise Exception(f"RPC Error {error.get('code', 'Unknown')}: {error.get('message', 'Unknown error')}")
+                code = error.get('code', 'Unknown') if isinstance(error, dict) else 'Unknown'
+                raise ValueError(f"RPC Error {code}")
             
-            return result.get('result')
+            if (result.get("jsonrpc") != "2.0"
+                    or result.get("id") != request_data["id"]
+                    or "result" not in result):
+                raise ValueError("Invalid RPC response")
+            return result["result"]
             
         except requests.exceptions.Timeout:
             raise Exception(f"RPC请求超时 ({self.timeout}s)")
@@ -158,17 +172,13 @@ class Aria2RPC:
         return self._make_request("aria2.changeGlobalOption", [options])
     
     def get_bt_tracker(self):
-        """获取当前的bt-tracker配置"""
-        try:
-            options = self.get_global_option()
-            tracker_str = options.get('bt-tracker', '')
-            if tracker_str:
-                return [t.strip() for t in tracker_str.split(',') if t.strip()]
-            return []
-        except Exception as e:
-            logging.error(f"获取bt-tracker失败: {e}")
-            return []
-    
+        """读取现有 tracker；RPC失败时停止，防止用空列表覆盖原配置。"""
+        options = self.get_global_option()
+        if not isinstance(options, dict) or not isinstance(options.get("bt-tracker", ""), str):
+            raise ValueError("Invalid RPC global options")
+        tracker_str = options.get("bt-tracker", "")
+        return [t.strip() for t in tracker_str.split(",") if t.strip()]
+
     def update_bt_tracker(self, trackers):
         """更新bt-tracker配置"""
         if not trackers:
@@ -183,6 +193,8 @@ class Aria2RPC:
             # 更新bt-tracker选项
             result = self.change_global_option({'bt-tracker': tracker_str})
             
+            if result != "OK":
+                raise ValueError("Unexpected RPC update response")
             logging.info("RPC更新bt-tracker成功")
             return True
             
@@ -276,38 +288,57 @@ def fetch_trackers(config):
 
 
 def is_valid_tracker(tracker):
-    """验证 tracker 格式是否有效"""
-    if not tracker:
+    """验证单个 tracker URL，不允许分隔符和无效主机/端口。"""
+    if not tracker or "," in tracker or any(ch.isspace() or ord(ch) < 32 for ch in tracker):
         return False
-    
-    # 基本的 URL 格式检查
-    valid_protocols = ['http://', 'https://', 'udp://']
-    if not any(tracker.startswith(protocol) for protocol in valid_protocols):
+    try:
+        parts = urlsplit(tracker)
+        if parts.scheme not in ("http", "https", "udp") or not parts.hostname:
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        port = parts.port
+        return (port is None or 1 <= port <= 65535) and (parts.scheme != "udp" or port is not None)
+    except ValueError:
         return False
-    
-    # 检查是否包含端口号
-    if '://' in tracker:
-        try:
-            # 简单的格式验证
-            parts = tracker.split('://', 1)
-            if len(parts) == 2 and parts[1]:
-                return True
-        except:
-            pass
-    
-    return False
+
 
 def extract_current_bt_trackers(config_lines):
-    """从配置文件中提取现有的 bt-tracker 列表"""
+    """从配置文件中提取全部现有 bt-tracker 列表，保留已有自定义项。"""
+    trackers = []
     for line in config_lines:
         line_stripped = line.strip()
         if line_stripped.startswith("bt-tracker="):
-            tracker_str = line_stripped[11:].strip()
-            if tracker_str:
-                # 支持逗号和换行分隔
-                trackers = re.split(r'[,\n]+', tracker_str)
-                return [t.strip() for t in trackers if t.strip()]
-    return []
+            trackers.extend(t.strip() for t in line_stripped[11:].split(",") if t.strip())
+    return trackers
+
+
+def _preserve_access_metadata(source, target):
+    """Preserve ownership/mode plus Linux xattrs, including POSIX ACLs.
+
+    Copy/verify after setting the owner and mode so the ACL mask stays correct.
+    A failure aborts before the caller replaces either the config or backup.
+    """
+    st, tmp_st = os.stat(source), os.stat(target)
+    if (st.st_uid, st.st_gid) != (tmp_st.st_uid, tmp_st.st_gid):
+        os.chown(target, st.st_uid, st.st_gid)
+    shutil.copymode(source, target)
+    if hasattr(os, "listxattr"):
+        source_attrs = {name: os.getxattr(source, name) for name in os.listxattr(source)}
+        # A file created in a directory with a default ACL can inherit an
+        # access ACL even when the original file doesn't have one.
+        for name in set(os.listxattr(target)) - set(source_attrs):
+            os.removexattr(target, name)
+        for name, value in source_attrs.items():
+            os.setxattr(target, name, value)
+        copied = {name: os.getxattr(target, name) for name in os.listxattr(target)}
+        if copied != source_attrs:
+            raise OSError("Replacement extended attributes could not be preserved")
+    # Verify the mode, including any ACL mask exposed through the group bits.
+    final = os.stat(target)
+    if (final.st_uid, final.st_gid, final.st_mode) != (st.st_uid, st.st_gid, st.st_mode):
+        raise OSError("Replacement ownership/mode could not be preserved")
+
 
 def backup_config_file(conf_path, config):
     """备份配置文件"""
@@ -320,8 +351,17 @@ def backup_config_file(conf_path, config):
     
     try:
         # 使用 Python 的 shutil 而不是系统命令，更安全
-        import shutil
-        shutil.copy2(conf_path, backup_path)
+        if os.path.realpath(conf_path) == os.path.realpath(backup_path) or os.path.islink(backup_path):
+            raise ValueError("Unsafe backup destination")
+        fd, tmp = tempfile.mkstemp(prefix=".tracker-backup-", dir=os.path.dirname(os.path.abspath(backup_path)))
+        os.close(fd)
+        try:
+            shutil.copy2(conf_path, tmp)
+            _preserve_access_metadata(conf_path, tmp)
+            os.replace(tmp, backup_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         logging.info(f"已备份原始配置至: {backup_path}")
         return True
     except Exception as e:
@@ -452,54 +492,68 @@ def update_bt_trackers_config_only(config):
     if not validate_config_file(conf_path):
         return False
     
-    # 备份配置文件
-    if not backup_config_file(conf_path, config):
-        logging.warning("备份失败，但继续执行更新")
-    
     try:
-        # 读取现有配置
-        with open(conf_path, 'r', encoding='utf-8', errors='ignore') as f:
+        # Keep the symlink (if any), and write beside its target atomically.
+        conf_path = os.path.realpath(conf_path)
+        with open(conf_path, "r", encoding="utf-8", newline="") as f:
+            before = os.fstat(f.fileno())
             lines = f.readlines()
-        
-        logging.info("已读取现有配置文件")
-        
-        # 提取现有 tracker
-        old_trackers = extract_current_bt_trackers(lines)
-        old_set = set(old_trackers)
+        def unchanged():
+            now = os.stat(conf_path)
+            return (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        old_set = set(extract_current_bt_trackers(lines))
         logging.info(f"现有 tracker 数量: {len(old_set)}")
-        
-        # 获取新的 tracker
+
         new_trackers = fetch_trackers(config)
         if not new_trackers:
-            logging.warning("未获取到任何新的 tracker")
+            logging.warning("未获取到任何新的tracker")
             return False
-        
-        # 合并和去重
-        combined_set = old_set.union(set(new_trackers))
+
+        combined_set = old_set.union(new_trackers)
         combined_list = sorted(combined_set)
-        
-        # 生成新的 tracker 行
-        tracker_line = "bt-tracker=" + ",".join(combined_list) + "\n"
-        
-        # 更新配置文件
-        updated = False
+        newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+        tracker_line = "bt-tracker=" + ",".join(combined_list) + newline
         new_lines = []
+        updated = False
         for line in lines:
             if line.strip().startswith("bt-tracker="):
-                new_lines.append(tracker_line)
-                updated = True
+                if not updated:
+                    new_lines.append(tracker_line)
+                    updated = True
             else:
                 new_lines.append(line)
-        
-        # 如果没有找到 bt-tracker 行，则添加
         if not updated:
+            if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+                new_lines[-1] += newline
             new_lines.append(tracker_line)
-            logging.info("未找到现有 bt-tracker 配置，已添加新配置")
-        
-        # 写入文件
-        with open(conf_path, 'w', encoding='utf-8') as f:
-            f.writelines(new_lines)
-        
+
+        if new_lines == lines:
+            if not unchanged():
+                raise ValueError("Config changed while retrieving tracker lists; retry")
+            logging.info("配置无变化；保留原配置及备份")
+            return True
+
+        # Do not change the file if a requested backup failed.
+        if not unchanged():
+            raise ValueError("Config changed while retrieving tracker lists; retry")
+        if not backup_config_file(conf_path, config):
+            return False
+
+        fd, tmp = tempfile.mkstemp(prefix=".tracker-", dir=os.path.dirname(conf_path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.writelines(new_lines)
+                f.flush()
+                os.fsync(f.fileno())
+            _preserve_access_metadata(conf_path, tmp)
+            if not unchanged():
+                raise ValueError("Config changed while preparing update; retry")
+            os.replace(tmp, conf_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
         # 统计和日志
         added = combined_set - old_set
         removed = old_set - combined_set  # 理论上不会有，但记录一下
@@ -808,8 +862,7 @@ def main():
             return
         
         if args.test_rpc:
-            test_rpc_connection(config)
-            return
+            sys.exit(0 if test_rpc_connection(config) else 1)
         
         logging.info("=" * 50)
         logging.info("Aria2 BT Tracker 更新工具启动")

@@ -1,7 +1,9 @@
 # Aria2 BT Tracker 自动更新工具
 
+[English](README.en.md) | 简体中文
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.6+](https://img.shields.io/badge/python-3.6+-blue.svg)](https://www.python.org/downloads/)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
 一个用于自动更新 Aria2 BT Tracker 列表的 Python 脚本，帮助保持 Aria2 的 BT Tracker 始终最新，提升下载的连通性和速度。
 
@@ -9,7 +11,7 @@
 
 - **多源获取**: 从多个公开的 Tracker 列表源获取最新地址
 - **智能合并**: 自动合并现有配置和新获取的 Tracker，智能去重
-- **安全备份**: 修改配置前自动备份原文件，保障安全
+- **安全备份**: 原子替换配置，备份失败时停止；内容无变化时不覆盖上次备份
 - **RPC动态更新**: 支持通过Aria2 RPC接口动态更新tracker，无需重启程序
 - **多种更新模式**: 支持配置文件更新、RPC更新、混合更新三种模式
 - **定时更新**: 使用 cron 定时任务，每天自动更新
@@ -18,27 +20,32 @@
 - **重试机制**: 支持重试机制，提高获取成功率
 - **格式验证**: Tracker 格式验证，确保有效性
 
+## 数据流
+
+![根据源码整理的数据流](docs/flow.svg)
+
+本工具自动修改 **aria2** 配置或全局 RPC 选项；目前不直接修改 qBittorrent。预览模式仅比较 aria2 本地配置与获取的列表，不修改 aria2 配置或发送 RPC 写入；可能创建本工具的配置文件和日志。
+
 ## 快速开始
 
-### 一键安装（推荐）
+### 推荐：先检查源码，再运行
 
 ```bash
-# 使用 curl 一键安装
-curl -fsSL https://raw.githubusercontent.com/yuanweize/BTtrackers-updater/main/install.sh | sudo bash
+git clone https://github.com/yuanweize/BTtrackers-updater.git
+cd BTtrackers-updater
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install requests
+python update_bt_trackers.py --help
 ```
 
-或者使用 wget：
-
-```bash
-# 使用 wget 一键安装
-wget -qO- https://raw.githubusercontent.com/yuanweize/BTtrackers-updater/main/install.sh | sudo bash
-```
+复制 `config.json` 为已被 Git 忽略的 `config.local.json`，按实际环境配置路径，以 `python update_bt_trackers.py -c config.local.json --dry-run` 预览。自动安装脚本需要 Linux 及 root 权限；它会修改系统目录和 cron，请先检查内容，不建议将远程脚本直接通过管道传给 sudo bash。
 
 ## 安装和配置
 
 ### 环境要求
 
-- Python 3.6+
+- 建议 Python 3.10 或更新版本；回归测试已验证 3.10 和 3.13。
 - requests 库
 
 ### 其他安装方式
@@ -86,28 +93,28 @@ chmod +x update_bt_trackers.py
 
 ```json
 {
-  "aria2_conf_path": "/opt/aria2/aria2.conf",     // Aria2 配置文件路径
-  "backup_enabled": true,                          // 是否启用备份
-  "backup_suffix": ".bak",                         // 备份文件后缀
-  "tracker_sources": [                             // Tracker 源列表
+  "aria2_conf_path": "/opt/aria2/aria2.conf",
+  "backup_enabled": true,
+  "backup_suffix": ".bak",
+  "tracker_sources": [
     "https://trackerslist.com/all.txt",
     "https://ngosang.github.io/trackerslist/trackers_all.txt",
     "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt",
     "https://raw.githubusercontent.com/DeSireFire/animeTrackerList/master/AT_all.txt"
   ],
-  "request_timeout": 10,                           // 请求超时时间（秒）
-  "max_retries": 3,                               // 最大重试次数
-  "log_level": "INFO",                            // 日志级别
-  "log_file": "bt_tracker_update.log",            // 日志文件路径
-  "rpc": {                                         // RPC 配置
-    "enabled": false,                              // 是否启用 RPC 功能
-    "url": "http://localhost:6800/jsonrpc",       // RPC 地址
-    "secret": "",                                  // RPC 访问密钥（可选）
-    "timeout": 10,                                // RPC 请求超时时间
-    "verify_ssl": true                             // 是否验证 SSL 证书
+  "request_timeout": 10,
+  "max_retries": 3,
+  "log_level": "INFO",
+  "log_file": "bt_tracker_update.log",
+  "rpc": {
+    "enabled": false,
+    "url": "http://localhost:6800/jsonrpc",
+    "secret": "",
+    "timeout": 10,
+    "verify_ssl": true
   },
-  "update_mode": "config",                         // 更新模式：config/rpc/hybrid
-  "fallback_to_config": true                      // RPC失败时是否回退到配置文件更新
+  "update_mode": "config",
+  "fallback_to_config": true
 }
 ```
 
@@ -125,7 +132,7 @@ chmod +x update_bt_trackers.py
    ```
    # 启用RPC
    enable-rpc=true
-   rpc-listen-all=true
+   rpc-listen-all=false
    rpc-listen-port=6800
    # 设置RPC访问密钥（强烈推荐）
    rpc-secret=your_secret_here
@@ -149,10 +156,10 @@ chmod +x update_bt_trackers.py
 
 ### 功能优势
 
-- **实时生效**: 无需重启aria2程序，tracker更新立即生效
+- **动态更新**: 无需重启aria2程序即可更新全局选项；在途任务是否采用新值取决于 aria2 行为
 - **不中断下载**: 现有下载任务不会受到影响
 - **远程管理**: 可以远程更新aria2的tracker配置
-- **安全可靠**: 支持密钥认证，确保操作安全
+- **密钥认证**: 支持 RPC 访问密钥；默认仅本地监听，远程访问应使用加密连接
 
 ### 使用步骤
 
@@ -185,7 +192,7 @@ python3 update_bt_trackers.py
 python3 update_bt_trackers.py --update-mode rpc
 
 # 指定RPC参数
-python3 update_bt_trackers.py --rpc-url http://localhost:6800/jsonrpc --rpc-secret mysecret
+python3 update_bt_trackers.py --rpc-url http://localhost:6800/jsonrpc --update-mode rpc
 
 # 混合模式（同时更新配置文件和RPC）
 python3 update_bt_trackers.py --update-mode hybrid
@@ -205,7 +212,7 @@ python3 update_bt_trackers.py --update-mode hybrid
 
 **解决方法：**
 1. 检查aria2是否正在运行：`ps aux | grep aria2`
-2. 检查RPC配置：`grep -E "(enable-rpc|rpc-listen|rpc-secret)" /opt/aria2/aria2.conf`
+2. 检查RPC配置：`grep -E "(enable-rpc|rpc-listen)" /opt/aria2/aria2.conf`
 3. 检查端口是否开放：`netstat -tlnp | grep 6800`
 
 #### 2. 认证失败
@@ -214,7 +221,7 @@ python3 update_bt_trackers.py --update-mode hybrid
 
 **解决方法：**
 1. 检查配置文件中的secret是否与aria2.conf中的rpc-secret一致
-2. 确保RPC密钥不包含特殊字符或空格
+2. 请勿在日志、命令行历史或截图中公开密钥。通过 HTTP 远程连接会明文传输 RPC 密钥；远程管理请使用可信本地隧道或 HTTPS。
 
 #### 3. RPC功能未启用
 
@@ -282,7 +289,7 @@ python3 update_bt_trackers.py --list-sources
 python3 update_bt_trackers.py --test-rpc                     # 测试RPC连接
 python3 update_bt_trackers.py --rpc                          # 启用RPC模式
 python3 update_bt_trackers.py --rpc-url http://localhost:6800/jsonrpc  # 指定RPC地址
-python3 update_bt_trackers.py --rpc-secret mysecret          # 指定RPC密钥
+# 安全建议：RPC密钥存入权限为600的配置文件
 python3 update_bt_trackers.py --update-mode hybrid           # 指定更新模式
 ```
 
@@ -370,18 +377,26 @@ watch -n 5 tail -n 20 bt_tracker_update.log
 3. **权限问题**
    ```bash
    chmod +x update_bt_trackers.py
-   chmod 644 config.json
+   chmod 600 config.json
    ```
 
 ### 测试运行
 
 ```bash
 # 测试配置文件
-python3 -c "import json; print(json.load(open('config.json')))"
+python3 -m json.tool config.json >/dev/null
 
 # 预览模式（不实际修改文件）
 python3 update_bt_trackers.py --dry-run
 ```
+
+## 回归测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试使用临时配置文件及模拟 RPC，不访问你的 aria2 实例。备份默认位于原配置目标文件的同一目录（符号链接保留）；运行账户需要该目录写权限，并应拥有目标配置文件和所属组（或有权限保留其所有者和组）。配置替换和备份在 Linux 上会保留并验证扩展属性，包括 POSIX 访问 ACL；如果无法保留则停止，保留原配置。发生配置或启用的备份错误时退出非零，不自动覆盖错误配置。修改权限或部署前请在临时文件上验证。
 
 ## 更新日志
 
