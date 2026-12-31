@@ -62,9 +62,13 @@ class CliFixtureTests(unittest.TestCase):
             prefix = [sys.executable, str(script), "-c", str(settings)]
             subprocess.run(prefix + ["--dry-run"], check=True, capture_output=True)
             self.assertEqual(conf.read_text(), "bt-tracker=" + old + "\n")
+            self.assertFalse(any(call["method"] == "aria2.changeGlobalOption" for call in calls))
+            calls.clear()
             subprocess.run(prefix, check=True, capture_output=True)
             expected = "bt-tracker=" + old + "," + new + "\n"
             self.assertEqual(conf.read_text(), expected)
+            self.assertFalse(any(call["method"] == "aria2.changeGlobalOption" for call in calls))
+            calls.clear()
             subprocess.run(prefix + ["--update-mode", "rpc"], check=True, capture_output=True)
             self.assertEqual(conf.read_text(), expected)
             self.assertEqual(calls[-1]["method"], "aria2.changeGlobalOption")

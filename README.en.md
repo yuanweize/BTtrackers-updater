@@ -29,7 +29,7 @@ The optional Linux installer writes system paths and sets up cron. Review it bef
 | `rpc` | Update the aria2 global RPC option only (optional configured fallback). |
 | `hybrid` | Attempt both operations, report each result separately; succeeds if at least one succeeds. |
 
-Keep backups enabled; if a requested backup cannot be created, the configuration is not changed. The backup is stored beside the resolved configuration target. The updater requires write permission to the parent directory. No-change runs preserve the previous backup. Invalid JSON configuration fails instead of silently falling back to defaults.
+Keep backups enabled; if a requested backup cannot be created, the configuration is not changed. The backup is stored beside the resolved configuration target. The updater requires write permission to the parent directory and should own the target file with its group (or be permitted to preserve its owner and group). On Linux, extended attributes including POSIX access ACLs are copied and verified for both the backup and replacement. If preservation fails, the original configuration is not replaced. No-change runs preserve the previous backup. Invalid JSON configuration fails instead of silently falling back to defaults.
 
 ## RPC connection
 

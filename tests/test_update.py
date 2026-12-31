@@ -1,13 +1,15 @@
 import json
 import os
 import stat
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
 
 from update_bt_trackers import (
-    Config, Aria2RPC, is_valid_tracker, update_bt_trackers_config_only,
+    Config, Aria2RPC, is_valid_tracker, _preserve_access_metadata, update_bt_trackers_config_only,
     update_bt_trackers_via_rpc, main,
 )
 
@@ -42,6 +44,75 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), raw)
         self.assertTrue(update_bt_trackers_config_only(self.cfg))
         self.assertEqual(backup.read_bytes(), raw)
+
+    @patch("update_bt_trackers.fetch_trackers")
+    def test_noop_reports_race(self, fetch):
+        self.conf.write_text("bt-tracker=" + self.old + "\n")
+        def concurrent_edit(_config):
+            self.conf.write_text("dir=/tmp\n")
+            return [self.old]
+        fetch.side_effect = concurrent_edit
+        self.assertFalse(update_bt_trackers_config_only(self.cfg))
+        self.assertEqual(self.conf.read_text(), "dir=/tmp\n")
+        self.assertFalse(Path(str(self.conf) + ".bak").exists())
+
+    @patch("update_bt_trackers.fetch_trackers")
+    def test_xattr_copy_failure_preserves_config(self, fetch):
+        self.conf.write_text("dir=/tmp\n")
+        self.cfg["backup_enabled"] = False
+        fetch.return_value = [self.new]
+        attr = "system.posix_acl_access"
+        with patch("update_bt_trackers.os.listxattr", create=True,
+                   side_effect=lambda path: [attr] if Path(path).resolve() == self.conf.resolve() else []), \
+                patch("update_bt_trackers.os.getxattr", return_value=b"fixture", create=True), \
+                patch("update_bt_trackers.os.setxattr", side_effect=PermissionError("fixture"), create=True):
+            self.assertFalse(update_bt_trackers_config_only(self.cfg))
+        self.assertEqual(self.conf.read_text(), "dir=/tmp\n")
+        self.assertFalse(list(self.conf.parent.glob(".tracker-*")))
+
+    def test_xattr_preservation_call_and_verify(self):
+        self.conf.write_text("fixture")
+        target = self.conf.with_name("target")
+        target.write_text("fixture updated")
+        attr = "system.posix_acl_access"
+        inherited = "user.default"
+        attrs = {str(self.conf): {attr: b"acl", "user.example": b"metadata"},
+                 str(target): {inherited: b"extra"}}
+        with patch("update_bt_trackers.os.listxattr", create=True,
+                   side_effect=lambda path: list(attrs[str(path)])), \
+                patch("update_bt_trackers.os.getxattr", create=True,
+                      side_effect=lambda path, name: attrs[str(path)][name]), \
+                patch("update_bt_trackers.os.setxattr", create=True,
+                      side_effect=lambda path, name, value: attrs[str(path)].update({name: value})), \
+                patch("update_bt_trackers.os.removexattr", create=True,
+                      side_effect=lambda path, name: attrs[str(path)].pop(name)):
+            _preserve_access_metadata(self.conf, target)
+        self.assertEqual(attrs[str(target)], attrs[str(self.conf)])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "setxattr"),
+                         "Linux POSIX ACL integration")
+    @patch("update_bt_trackers.fetch_trackers")
+    def test_linux_acl_and_xattrs_survive_backups_and_replacement(self, fetch):
+        self.conf.write_text("dir=/tmp\n")
+        # Linux POSIX ACL xattr format: user_obj, named user, group_obj, mask, other.
+        named_uid = 65534 if os.getuid() != 65534 else 65533
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perms, ident) for tag, perms, ident in
+            [(1, 6, 0xffffffff), (2, 4, named_uid), (4, 0, 0xffffffff),
+             (16, 4, 0xffffffff), (32, 0, 0xffffffff)])
+        try:
+            os.setxattr(self.conf, "system.posix_acl_access", acl)
+            os.setxattr(self.conf, "user.fixture", b"fixture-data")
+        except OSError as error:
+            self.skipTest("Test filesystem cannot store fixture ACL: " + str(error))
+        expected = {name: os.getxattr(self.conf, name) for name in os.listxattr(self.conf)}
+        self.assertIn("system.posix_acl_access", expected)
+        mode = stat.S_IMODE(self.conf.stat().st_mode)
+        fetch.return_value = [self.new]
+        self.assertTrue(update_bt_trackers_config_only(self.cfg))
+        for path in (self.conf, Path(str(self.conf) + ".bak")):
+            self.assertEqual({name: os.getxattr(path, name) for name in os.listxattr(path)}, expected)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
 
     @patch("update_bt_trackers.fetch_trackers")
     def test_append_missing_newline(self, fetch):
@@ -119,6 +190,24 @@ class TrackerTests(unittest.TestCase):
                 return response
             post.side_effect = fixture
             self.assertTrue(client.update_bt_tracker([self.new]))
+        for variant in ("wrong_id", "missing_result", "bad_version", "not_object"):
+            with self.subTest(variant=variant), patch("update_bt_trackers.requests.post") as post:
+                def malformed(url, **kwargs):
+                    response = Mock(status_code=200)
+                    message = {"jsonrpc": "2.0", "id": kwargs["json"]["id"], "result": "OK"}
+                    if variant == "wrong_id":
+                        message["id"] = "other"
+                    elif variant == "missing_result":
+                        del message["result"]
+                    elif variant == "bad_version":
+                        message["jsonrpc"] = "1.0"
+                    else:
+                        message = ["OK"]
+                    response.json.return_value = message
+                    return response
+                post.side_effect = malformed
+                with self.assertRaises(ValueError):
+                    client._make_request("aria2.changeGlobalOption", params)
         with patch.object(client, "change_global_option", return_value=None):
             self.assertFalse(client.update_bt_tracker([self.new]))
 

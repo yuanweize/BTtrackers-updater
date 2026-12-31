@@ -313,6 +313,33 @@ def extract_current_bt_trackers(config_lines):
     return trackers
 
 
+def _preserve_access_metadata(source, target):
+    """Preserve ownership/mode plus Linux xattrs, including POSIX ACLs.
+
+    Copy/verify after setting the owner and mode so the ACL mask stays correct.
+    A failure aborts before the caller replaces either the config or backup.
+    """
+    st, tmp_st = os.stat(source), os.stat(target)
+    if (st.st_uid, st.st_gid) != (tmp_st.st_uid, tmp_st.st_gid):
+        os.chown(target, st.st_uid, st.st_gid)
+    shutil.copymode(source, target)
+    if hasattr(os, "listxattr"):
+        source_attrs = {name: os.getxattr(source, name) for name in os.listxattr(source)}
+        # A file created in a directory with a default ACL can inherit an
+        # access ACL even when the original file doesn't have one.
+        for name in set(os.listxattr(target)) - set(source_attrs):
+            os.removexattr(target, name)
+        for name, value in source_attrs.items():
+            os.setxattr(target, name, value)
+        copied = {name: os.getxattr(target, name) for name in os.listxattr(target)}
+        if copied != source_attrs:
+            raise OSError("Replacement extended attributes could not be preserved")
+    # Verify the mode, including any ACL mask exposed through the group bits.
+    final = os.stat(target)
+    if (final.st_uid, final.st_gid, final.st_mode) != (st.st_uid, st.st_gid, st.st_mode):
+        raise OSError("Replacement ownership/mode could not be preserved")
+
+
 def backup_config_file(conf_path, config):
     """备份配置文件"""
     if not config.get('backup_enabled', True):
@@ -330,10 +357,7 @@ def backup_config_file(conf_path, config):
         os.close(fd)
         try:
             shutil.copy2(conf_path, tmp)
-            st, tmp_st = os.stat(conf_path), os.stat(tmp)
-            if (st.st_uid, st.st_gid) != (tmp_st.st_uid, tmp_st.st_gid):
-                os.chown(tmp, st.st_uid, st.st_gid)
-                shutil.copymode(conf_path, tmp)
+            _preserve_access_metadata(conf_path, tmp)
             os.replace(tmp, backup_path)
         finally:
             if os.path.exists(tmp):
@@ -476,8 +500,8 @@ def update_bt_trackers_config_only(config):
             lines = f.readlines()
         def unchanged():
             now = os.stat(conf_path)
-            return (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (
-                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            return (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
         old_set = set(extract_current_bt_trackers(lines))
         logging.info(f"现有 tracker 数量: {len(old_set)}")
 
@@ -505,6 +529,8 @@ def update_bt_trackers_config_only(config):
             new_lines.append(tracker_line)
 
         if new_lines == lines:
+            if not unchanged():
+                raise ValueError("Config changed while retrieving tracker lists; retry")
             logging.info("配置无变化；保留原配置及备份")
             return True
 
@@ -520,11 +546,7 @@ def update_bt_trackers_config_only(config):
                 f.writelines(new_lines)
                 f.flush()
                 os.fsync(f.fileno())
-            st = os.stat(conf_path)
-            tmp_st = os.stat(tmp)
-            if (tmp_st.st_uid, tmp_st.st_gid) != (st.st_uid, st.st_gid):
-                os.chown(tmp, st.st_uid, st.st_gid)
-            shutil.copymode(conf_path, tmp)
+            _preserve_access_metadata(conf_path, tmp)
             if not unchanged():
                 raise ValueError("Config changed while preparing update; retry")
             os.replace(tmp, conf_path)
